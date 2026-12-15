@@ -8,38 +8,180 @@ on:
     paths-ignore:
       - 'README.md'
       - 'docs/**'
-
   workflow_dispatch:
+    inputs:
+      release_notes:
+        description: 'Optional custom release notes'
+        required: false
+        default: ''
+      mandatory_update:
+        description: 'Mark this release as a mandatory update'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  build-and-release:
+    name: Build, Sign, Verify & Release JARVIS APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup JDK 17
+      - name: Set up JDK 17 with Gradle Cache
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: 'gradle'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Grant Permission
+      - name: Grant Execute Permission for Gradle Wrapper
         run: chmod +x gradlew
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease
+      - name: Validate Signing Secrets
+        env:
+          HAS_BASE64: ${{ secrets.KEYSTORE_BASE64 != '' }}
+          HAS_FILE: ${{ secrets.KEYSTORE_FILE != '' }}
+          HAS_STORE_PASS: ${{ secrets.KEYSTORE_PASSWORD != '' }}
+          HAS_ALIAS: ${{ secrets.KEY_ALIAS != '' }}
+          HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
+        run: |
+          missing=""
+          [ "$HAS_BASE64" != "true" ] && missing="$missing KEYSTORE_BASE64"
+          [ "$HAS_FILE" != "true" ] && missing="$missing KEYSTORE_FILE"
+          [ "$HAS_STORE_PASS" != "true" ] && missing="$missing KEYSTORE_PASSWORD"
+          [ "$HAS_ALIAS" != "true" ] && missing="$missing KEY_ALIAS"
+          [ "$HAS_KEY_PASS" != "true" ] && missing="$missing KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required GitHub Actions secret(s):$missing"
+            exit 1
+          fi
+          echo "All 5 required signing secrets are present."
 
-      - name: Upload APK Artifact
+      - name: Decode Existing Release Keystore & Extract Certificate Fingerprint
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_FILE: ${{ secrets.KEYSTORE_FILE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          KS_NAME="$(basename "${KEYSTORE_FILE}")"
+          [ -z "$KS_NAME" ] && KS_NAME="release-keystore.jks"
+          KS_PATH="${{ runner.temp }}/${KS_NAME}"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
+          if [ ! -s "$KS_PATH" ]; then
+            echo "::error::Decoded keystore file is empty."
+            exit 1
+          fi
+          CERT_SHA256="$(keytool -list -v -keystore "$KS_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" \
+            | grep -E 'SHA256:|SHA-256:' | head -n1 | sed -E 's/.*SHA-?256:\s*//' | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
+          if [ ${#CERT_SHA256} -ne 64 ]; then
+            echo "::error::Could not extract 64-char SHA-256 fingerprint from keystore alias '$KEY_ALIAS'."
+            exit 1
+          fi
+          echo "JARVIS_RELEASE_STORE_FILE=$KS_PATH" >> "$GITHUB_ENV"
+          echo "JARVIS_RELEASE_CERT_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
+          echo "Keystore decoded and certificate SHA-256 verified."
+
+      - name: Compute Monotonic Version Metadata
+        id: version
+        run: |
+          V_CODE=$((172 + GITHUB_RUN_NUMBER))
+          V_NAME="2.18.${GITHUB_RUN_NUMBER}"
+          TAG_NAME="v${V_NAME}-b${GITHUB_RUN_NUMBER}"
+          echo "version_code=$V_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$V_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "JARVIS_VERSION_CODE=$V_CODE" >> "$GITHUB_ENV"
+          echo "JARVIS_VERSION_NAME=$V_NAME" >> "$GITHUB_ENV"
+
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest --no-daemon
+
+      - name: Build Signed Release APK
+        env:
+          JARVIS_RELEASE_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          JARVIS_RELEASE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          JARVIS_RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon
+
+      - name: Locate, Verify Signing & Package Release Assets
+        id: pkg
+        run: |
+          RAW_APK="$(find app/build/outputs/apk/release -name '*.apk' | head -n1)"
+          if [ -z "$RAW_APK" ] || [ ! -f "$RAW_APK" ]; then
+            echo "::error::Signed release APK was not generated."
+            exit 1
+          fi
+          APK_NAME="Jarvis-v${{ steps.version.outputs.version_name }}-release.apk"
+          cp "$RAW_APK" "$APK_NAME"
+
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_NAME"
+          else
+            jarsigner -verify -verbose "$APK_NAME" > /dev/null
+          fi
+
+          APK_SHA256="$(sha256sum "$APK_NAME" | awk '{print toupper($1)}')"
+          APK_SIZE="$(wc -c < "$APK_NAME" | tr -d ' ')"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          CUSTOM_NOTES="${{ github.event.inputs.release_notes }}"
+          MANDATORY="${{ github.event.inputs.mandatory_update }}"
+          [ -z "$MANDATORY" ] && MANDATORY="false"
+
+          python3 - <<PY
+          import json
+          notes = [
+              "Signed release build v${{ steps.version.outputs.version_name }} (versionCode ${{ steps.version.outputs.version_code }})",
+              "Latest change: " + """$COMMIT_MSG""".replace('"', "'"),
+              "Automatic GitHub Release & verified in-app APK updater"
+          ]
+          custom = """$CUSTOM_NOTES""".strip()
+          if custom:
+              notes.insert(0, custom)
+          manifest = {
+              "versionName": "${{ steps.version.outputs.version_name }}",
+              "versionCode": int("${{ steps.version.outputs.version_code }}"),
+              "releaseTitle": "JARVIS v${{ steps.version.outputs.version_name }}",
+              "releaseNotes": notes,
+              "apkUrl": "https://github.com/${{ github.repository }}/releases/download/${{ steps.version.outputs.tag_name }}/$APK_NAME",
+              "sha256": "$APK_SHA256",
+              "apkSizeBytes": int("$APK_SIZE"),
+              "mandatory": ("$MANDATORY".lower() == "true")
+          }
+          with open("jarvis-update.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          PY
+
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: JARVIS-APK
-          path: app/build/outputs/apk/release/*.apk
+          name: JARVIS-Signed-Release-APK
+          path: |
+            ${{ steps.pkg.outputs.apk_name }}
+            jarvis-update.json
           if-no-files-found: error
+
+      - name: Publish Signed GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: "JARVIS v${{ steps.version.outputs.version_name }} (Build #${{ github.run_number }})"
+          generate_release_notes: true
+          make_latest: true
+          body: |
+            Automated signed release build for **JARVIS** (`com.jarvis.assistant`).
+            - **versionName**: `${{ steps.version.outputs.version_name }}`
+            - **versionCode**: `${{ steps.version.outputs.version_code }}`
+            - **APK SHA-256**: `${{ steps.pkg.outputs.apk_sha256 }}`
+          files: |
+            ${{ steps.pkg.outputs.apk_name }}
+            jarvis-update.json

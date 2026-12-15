@@ -31,6 +31,9 @@ val defaultElevenLabsApiKey = configuredValue("JARVIS_ELEVENLABS_API_KEY").orEmp
 val defaultElevenLabsVoiceId = configuredValue("JARVIS_ELEVENLABS_VOICE_ID")?.ifBlank { null } ?: "NS2XUDKoFptzsjBWNOWe"
 val releaseSigningReady = listOf(releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword).all { !it.isNullOrBlank() }
 
+val configuredVersionCode = configuredValue("JARVIS_VERSION_CODE")?.toIntOrNull() ?: 173
+val configuredVersionName = configuredValue("JARVIS_VERSION_NAME")?.ifBlank { null } ?: "2.18.1"
+
 android {
     namespace = "com.jarvis.assistant"
     compileSdk = 34
@@ -39,8 +42,8 @@ android {
         applicationId = "com.jarvis.assistant"
         minSdk = 26
         targetSdk = 34
-        versionCode = 172
-        versionName = "2.18.0"
+        versionCode = configuredVersionCode
+        versionName = configuredVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEVELOPER_NAME", buildConfigString(developerName.ifBlank { "Unverified developer" }))

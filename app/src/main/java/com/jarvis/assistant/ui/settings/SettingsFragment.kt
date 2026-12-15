@@ -219,6 +219,10 @@ class SettingsFragment : Fragment() {
         }
         binding.tvServiceConnectorsBadge.text = "$connectedServices/10"
         binding.tvServiceConnectorsSubtitle.text = "$connectedServices of 10 Official Services Connected"
+
+        val checker = com.jarvis.assistant.updater.GitHubReleaseUpdateChecker(requireContext())
+        val (curName, curCode) = checker.getInstalledVersion()
+        binding.tvUpdateSubtitle.text = "Installed v$curName ($curCode) • Tap to check GitHub"
     }
 
     private fun setupClickListeners() {
@@ -312,6 +316,11 @@ class SettingsFragment : Fragment() {
 
         binding.rowPrivacyPolicy.setOnClickListener {
             startActivity(Intent(requireContext(), PrivacyShieldActivity::class.java))
+        }
+
+        binding.rowCheckUpdates.setOnClickListener {
+            Toast.makeText(requireContext(), "Checking GitHub Releases...", Toast.LENGTH_SHORT).show()
+            (activity as? com.jarvis.assistant.ui.home.MainActivity)?.checkForAppUpdates(force = true)
         }
 
         binding.rowAppIdentity.setOnClickListener {

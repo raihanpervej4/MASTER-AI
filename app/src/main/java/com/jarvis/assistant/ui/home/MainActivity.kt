@@ -211,6 +211,7 @@ class MainActivity : AppCompatActivity() {
         setupNavigationDock()
         selectTab(currentTab)
         observeViewModel()
+        checkForAppUpdates(force = false)
 
         // Keep MYRA completely silent on app open; personality & greeting activate ONLY when START is tapped.
 
@@ -244,6 +245,37 @@ class MainActivity : AppCompatActivity() {
             applySystemBarsForTab(currentTab)
         }
         applyRgbEdgeLightConfig()
+    }
+
+    fun checkForAppUpdates(force: Boolean) {
+        val checker = com.jarvis.assistant.updater.GitHubReleaseUpdateChecker(this)
+        lifecycleScope.launch {
+            when (val res = checker.checkForUpdates(force = force)) {
+                is com.jarvis.assistant.updater.GitHubReleaseUpdateChecker.CheckResult.UpdateAvailable -> {
+                    val meta = res.metadata
+                    if (!force && !meta.mandatory && checker.isDismissed(meta)) return@launch
+                    if (!isFinishing && supportFragmentManager.findFragmentByTag(com.jarvis.assistant.updater.JarvisUpdateDialogFragment.TAG) == null) {
+                        com.jarvis.assistant.updater.JarvisUpdateDialogFragment
+                            .newInstance(meta, res.currentVersionName, res.currentVersionCode)
+                            .show(supportFragmentManager, com.jarvis.assistant.updater.JarvisUpdateDialogFragment.TAG)
+                    }
+                }
+                is com.jarvis.assistant.updater.GitHubReleaseUpdateChecker.CheckResult.UpToDate -> {
+                    if (force) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "JARVIS v${res.currentVersionName} (${res.currentVersionCode}) is up to date.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                is com.jarvis.assistant.updater.GitHubReleaseUpdateChecker.CheckResult.Error -> {
+                    if (force) {
+                        Toast.makeText(this@MainActivity, res.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
     }
 
     private fun applyRgbEdgeLightConfig() {
