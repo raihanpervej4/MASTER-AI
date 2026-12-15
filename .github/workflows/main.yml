@@ -91,9 +91,19 @@ jobs:
                   s += "=" * pad
               try:
                   data = base64.b64decode(s, validate=False)
+                  # Handle double-encoded Base64 if present
+                  if data.lstrip()[:4].isalnum() and len(data) > 200 and not data.startswith(b"\xfe\xed\xfe\xed") and not data.startswith(b"\x30\x82"):
+                      try:
+                          inner = base64.b64decode(data, validate=False)
+                          if len(inner) > 200:
+                              data = inner
+                      except Exception:
+                          pass
                   return data if len(data) > 64 else None
               except Exception:
                   return None
+
+          print(f"Diagnostics (lengths only): KEYSTORE_BASE64_len={len(ks_b64_secret)}, KEYSTORE_FILE_len={len(ks_file_secret)}, KEYSTORE_PASS_len={len(ks_pass)}, KEY_ALIAS_len={len(ks_alias)}")
 
           # Determine target filename safely
           base_name = "release-keystore.jks"
@@ -116,7 +126,7 @@ jobs:
                   with open(ks_path, "wb") as f:
                       f.write(decoded_from_file_secret)
               else:
-                  print("::error::KEYSTORE_BASE64 could not be decoded as valid Base64 keystore bytes and KEYSTORE_FILE is not a readable keystore file. Please re-encode your keystore (`base64 -w 0 release.jks`) into KEYSTORE_BASE64.")
+                  print("::error::KEYSTORE_BASE64 does not contain a valid encoded keystore (a real .jks/.p12 keystore is ~1.5-4KB, >=2000 Base64 chars). Please update GitHub Secret KEYSTORE_BASE64 with `base64 -w 0 your-keystore.jks` without generating a replacement keystore.")
                   raise SystemExit(1)
 
           proc = subprocess.run(
