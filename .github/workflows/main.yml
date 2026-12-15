@@ -69,23 +69,78 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
-          KS_NAME="$(basename "${KEYSTORE_FILE}")"
-          [ -z "$KS_NAME" ] && KS_NAME="release-keystore.jks"
-          KS_PATH="${{ runner.temp }}/${KS_NAME}"
-          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS_PATH"
-          if [ ! -s "$KS_PATH" ]; then
-            echo "::error::Decoded keystore file is empty."
-            exit 1
-          fi
-          CERT_SHA256="$(keytool -list -v -keystore "$KS_PATH" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" \
-            | grep -E 'SHA256:|SHA-256:' | head -n1 | sed -E 's/.*SHA-?256:\s*//' | tr -d ': ' | tr '[:lower:]' '[:upper:]')"
-          if [ ${#CERT_SHA256} -ne 64 ]; then
-            echo "::error::Could not extract 64-char SHA-256 fingerprint from keystore alias '$KEY_ALIAS'."
-            exit 1
-          fi
-          echo "JARVIS_RELEASE_STORE_FILE=$KS_PATH" >> "$GITHUB_ENV"
-          echo "JARVIS_RELEASE_CERT_SHA256=$CERT_SHA256" >> "$GITHUB_ENV"
-          echo "Keystore decoded and certificate SHA-256 verified."
+          python3 - <<'PY'
+          import base64, os, re, shutil, subprocess
+
+          runner_temp = os.environ["RUNNER_TEMP"]
+          ks_file_secret = os.environ.get("KEYSTORE_FILE", "").strip()
+          ks_b64_secret = os.environ.get("KEYSTORE_BASE64", "").strip()
+          ks_pass = os.environ.get("KEYSTORE_PASSWORD", "")
+          ks_alias = os.environ.get("KEY_ALIAS", "")
+
+          def try_decode_b64(raw: str):
+              if not raw:
+                  return None
+              s = re.sub(r"^data:[^;]+;base64,", "", raw.strip(), flags=re.I)
+              s = s.replace("-", "+").replace("_", "/")
+              s = re.sub(r"[^A-Za-z0-9+/=]", "", s)
+              if len(s) < 32:
+                  return None
+              pad = (-len(s)) % 4
+              if pad:
+                  s += "=" * pad
+              try:
+                  data = base64.b64decode(s, validate=False)
+                  return data if len(data) > 64 else None
+              except Exception:
+                  return None
+
+          # Determine target filename safely
+          base_name = "release-keystore.jks"
+          if ks_file_secret and len(ks_file_secret) < 120 and "\n" not in ks_file_secret:
+              candidate_name = os.path.basename(ks_file_secret)
+              if candidate_name:
+                  base_name = candidate_name
+          ks_path = os.path.join(runner_temp, base_name)
+
+          decoded = try_decode_b64(ks_b64_secret)
+          if decoded is not None:
+              with open(ks_path, "wb") as f:
+                  f.write(decoded)
+          elif ks_file_secret and os.path.isfile(ks_file_secret):
+              shutil.copyfile(ks_file_secret, ks_path)
+          else:
+              decoded_from_file_secret = try_decode_b64(ks_file_secret)
+              if decoded_from_file_secret is not None:
+                  ks_path = os.path.join(runner_temp, "release-keystore.jks")
+                  with open(ks_path, "wb") as f:
+                      f.write(decoded_from_file_secret)
+              else:
+                  print("::error::KEYSTORE_BASE64 could not be decoded as valid Base64 keystore bytes and KEYSTORE_FILE is not a readable keystore file. Please re-encode your keystore (`base64 -w 0 release.jks`) into KEYSTORE_BASE64.")
+                  raise SystemExit(1)
+
+          proc = subprocess.run(
+              ["keytool", "-list", "-v", "-keystore", ks_path, "-storepass", ks_pass, "-alias", ks_alias],
+              capture_output=True, text=True
+          )
+          if proc.returncode != 0:
+              print("::error::Keystore decoded, but keytool failed to read alias/store (check KEYSTORE_PASSWORD, KEY_ALIAS, or keystore encoding).")
+              raise SystemExit(1)
+
+          m = re.search(r"SHA-?256:\s*([0-9A-Fa-f:]+)", proc.stdout)
+          if not m:
+              print("::error::Could not extract SHA-256 certificate fingerprint from keystore.")
+              raise SystemExit(1)
+          cert_sha = m.group(1).replace(":", "").upper()
+          if len(cert_sha) != 64:
+              print("::error::Extracted certificate SHA-256 length is invalid.")
+              raise SystemExit(1)
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_f:
+              env_f.write(f"JARVIS_RELEASE_STORE_FILE={ks_path}\n")
+              env_f.write(f"JARVIS_RELEASE_CERT_SHA256={cert_sha}\n")
+          print("Keystore decoded and certificate SHA-256 verified.")
+          PY
 
       - name: Compute Monotonic Version Metadata
         id: version
